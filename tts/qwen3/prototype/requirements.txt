@@ -1,0 +1,9 @@
+# Prototype dependencies for running existing Qwen3-TTS ONNX exports (Python 3.12+).
+# For TRT-RTX GPU execution on CUDA 13, onnxruntime-ep-nv-tensorrt-rtx pulls the cu13 package.
+onnxruntime==1.30.0
+onnxruntime-ep-nv-tensorrt-rtx==0.5.1
+onnx>=1.22.0
+numpy>=2.0.0
+soundfile>=0.13.0
+tokenizers>=0.21.0
+huggingface_hub>=1.0.0
