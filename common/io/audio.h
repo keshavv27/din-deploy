@@ -23,4 +23,7 @@ struct Audio
 // Decode to mono floats at the requested sample rate.
 Audio LoadAudio(const std::filesystem::path& path, int target_rate);
 
+// Encode mono float32 samples in [-1, 1] to a 16-bit PCM WAV file.
+void SaveAudio(const std::filesystem::path& path, const Audio& audio);
+
 }  // namespace din::io

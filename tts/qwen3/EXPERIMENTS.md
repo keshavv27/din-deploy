@@ -214,21 +214,45 @@ Every graph transformation in `tts/qwen3/model_export/export_qwen3_tts.py` is in
 
 ---
 
+## Experiment 5 — Native C++ Runtime (`din_tts_qwen3` / `din_tts_qwen3_cli`) & `din::io::SaveAudio`
+
+**Date:** 2026-12-08  
+**Targets:** `din_tts_qwen3` (static lib), `din_tts_qwen3_cli` (exe), `din_tts_qwen3_unit_test` (CTest)  
+**Shared additions:** `din::io::SaveAudio` in `common/io/audio.h/.cpp` using already-vendored `miniaudio` (`ma_encoder`, 16-bit PCM WAV).  
+**Runtime details:** Built with MSVC + Ninja (`windows-x64` Release, ORT `1.29.0`, TensorRT-RTX `1.7.1.116`, CUDA `13.5`). Uses `din::common::OrtRunner` (AOT `Ort::CompileModel` EP-context caching + `ORT_DISABLE_ALL` + `disable_cpu_ep_fallback=1`), one shared GPU `Ort::SyncStream`, optional `cudaMemsetAsync` KV zeroing, CUDA graphs on static Talker/CodePredictor/Vocoder sessions, `disable_synchronize_execution_providers=1` during decode, and full upstream stochastic sampling (`tts/qwen3/sampling.h`).
+
+### Benchmarks (RTX 5090, Full Upstream `subtalker_dosample=true` Sampling)
+
+| Run | Provider / Export | Frames (Audio) | Prefill | Talker Decode | Code Predictor (15×/f) | Vocoder | **E2E** | **ms/frame** | **RTF** | **Speed vs RT** |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5a | C++ `trt-rtx` (BF16, steady-state run 3, `ryan`) | 116 (9.28 s) | 4.1 ms | **1.69 ms/f** (195.7 ms) | **5.36 ms/f** (621.3 ms; `0.36 ms/step`) | **24.8 ms** | **0.849 s** | **7.32 ms** | **0.0915** | **10.93×** |
+| 5b | C++ `trt-rtx` (BF16, warm EP-context run 2, `ryan`) | 116 (9.28 s) | 5.9 ms | 1.69 ms/f (196.2 ms) | 5.33 ms/f (618.7 ms) | 26.2 ms | **0.850 s** | **7.33 ms** | **0.0916** | **10.92×** |
+| 5c | C++ `cpu` (FP32, `serena`) | 61 (4.88 s) | 187.3 ms | 49.37 ms/f (3.012 s) | 141.32 ms/f (8.621 s) | 676.5 ms | 12.55 s | 205.7 ms | 2.572 | 0.39× |
+
+* **Warm EP-context startup + 2 full syntheses:** `4.26 s` total wall clock (~`2.5 s` to deserialize all 8 TRT-RTX EP contexts & populate embedding tables).
+* **End-to-end speedup trajectory (same prompt, RTX 5090):**
+  * Exp 2c (`elbruno` FP32 dyn KV, Python): `29.26 ms/frame` (`2.73× RT`)
+  * Exp 4 (native opset-24 BF16 `TensorScatter`, Python): `10.34 ms/frame` (`7.74× RT`)
+  * **Exp 5 (native opset-24 BF16 `TensorScatter`, C++):** **`7.32 ms/frame` (`10.93× RT`, `28.1×` faster per frame than C++ CPU FP32!)**
+* **Unit tests (`din_tts_qwen3_unit_test`):** Passed via `ctest` (`0.01 s`) covering Talker control-token suppression, deduplicated repetition penalty, deterministic seeded top-k/top-p sampling, and 24 kHz PCM16 `SaveAudio`/`LoadAudio` round-trip (`max_err < 1e-4`).
+* **Build note (Windows spaces in path):** Upstream `TensorRT-RTX-EP-ABI` `v0.5.0` had an unquoted `-DEF:${CMAKE_SOURCE_DIR}/src/tensorrt_rtx_execution_provider.def` in its `CMakeLists.txt` (line 496), which failed MSVC `link.exe` when the workspace path contains spaces (`Keshav V`). Quoting the path in the fetched build tree resolved linking cleanly.
+
+---
+
 ## Bottlenecks & Action Plan for Production `din-deploy` Integration
 
-Experiment 4 achieves **7.74× real-time (`10.34 ms/frame`, `RTF = 0.129`)** in Python on RTX 5090 with full upstream sampling (`subtalker_dosample=true`). Remaining gains and C++ integration steps:
+Experiment 5 delivers **10.93× real-time (`7.32 ms/frame`, `RTF = 0.0915`)** natively in C++ on RTX 5090 with full upstream sampling (`subtalker_dosample=true`) and zero external plugins. Remaining optimization & feature milestones:
 
-1. **C++ Runtime & Shared** `common/` **Additions:**
-   * Add `din::io::SaveAudio` to `common/io/audio.h/.cpp` using the already-vendored `miniaudio` (`ma_encoder`).
-   * Reuse `din::common::OrtRunner`, `din::common::TensorBuffer`, `din::common::Rng` (Philox), and `din::io::Tokenizer` (`ByteBpeJson`).
-   * Implement `tts/qwen3/` (`din_tts_qwen3` library + `din_tts_qwen3_cli`), removing Python's ~1.1 ms/frame sampling overhead and ~15×/frame host binding syncs.
-2. **Optional Code Predictor Further Optimization:**
-   * In C++, keeping `cp_embed` GPU-resident (or feeding `token_id` directly inside `code_predictor.onnx`) and using `disable_synchronize_execution_providers=1` on one shared `Ort::SyncStream` should cut `6.65 ms/frame` even further; an optional unrolled greedy `code_predictor` graph is a clean follow-up experiment.
-3. **Model & Feature Expansion (after 0.6B CustomVoice C++ CLI is solid):**
-   * Verify `1.7B-CustomVoice` and `1.7B-VoiceDesign` (`instruct` prompt support) on the same exporter/runtime.
+1. **Optional Code Predictor Further Optimization (`73%` of C++ E2E time):**
+   * `code_predictor` currently does 15 host↔device round-trips per frame (`0.36 ms/step × 15 = 5.36 ms/frame`). Next options to explore:
+     * Keep `cp_embed` lookup inside `code_predictor.onnx` / on-device to cut H2D embedding upload per step.
+     * Evaluate an optional unrolled greedy `code_predictor` graph (1 dispatch/frame vs. 15) alongside an objective WER + subjective listening comparison against `subtalker_dosample=true`.
+2. **Model & Feature Expansion:**
+   * Verify `1.7B-CustomVoice` and `1.7B-VoiceDesign` (`instruct` prompt support) on `export_qwen3_tts.py` + `din_tts_qwen3_cli`.
    * Add `0.6B/1.7B-Base` voice cloning (`speaker_encoder.onnx` + `speech_encoder.onnx`).
-   * Add stateful streaming vocoder export (`4–8` frames) for low-latency incremental playback.
-4. **Next Immediate Verification Steps:**
+   * Add stateful streaming vocoder export (`4–8` frames) + streaming PCM stdout mode (`--stream`) for low-latency incremental playback.
+3. **Next Verification Steps:**
    - [x] Build and validate `tts/qwen3/model_export/export_qwen3_tts.py` & `validate_qwen3_tts.py` (opset 24, BF16 + FP32, `TensorScatter`) on `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`.
-   - [ ] Add `din::io::SaveAudio` (`common/io/audio.h/.cpp`) and build `tts/qwen3/` C++ runtime + `din_tts_qwen3_cli` target.
+   - [x] Add `din::io::SaveAudio` (`common/io/audio.h/.cpp`) and build `tts/qwen3/` C++ runtime + `din_tts_qwen3_cli` + unit tests.
    - [ ] Add round-trip ASR intelligibility check (transcribe generated WAVs with `din_asr_qwen3_cli`).
+   - [ ] Update top-level `README.md` supported models table once ready to merge.
