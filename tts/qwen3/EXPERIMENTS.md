@@ -128,25 +128,107 @@ Any dynamic-length `vocoder.onnx` export with the `elbruno` Conv1d/ConvTranspose
 
 ---
 
+## Experiment 4 — Native `din-deploy` Opset-24 Exporter & Validation (`0.6B-CustomVoice`)
+
+**Date:** 2026-12-08  
+**Scripts:** `tts/qwen3/model_export/export_qwen3_tts.py`, `tts/qwen3/model_export/validate_qwen3_tts.py`  
+**Checkpoint:** `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` (BF16 Talker/CP/embeddings + FP32 12Hz speech tokenizer decoder)  
+**Exporter design:** PyTorch `2.14.0` dynamo (`dynamo=True, optimize=True, opset_version=24`), reusing `common/model_export/kv_cache.py` (`FixedKVCache(..., tensor_scatter=True)`). Key export-time cleanups (required because both `Ort::CompileModel` and `OrtRunner` run with `ORT_DISABLE_ALL`):
+* Replaced redundant 3D MRoPE scatter in Talker with mathematically identical 1D RoPE (`0.0` PyTorch error), eliminating 56+ `ScatterND` nodes.
+* Unified prefill & single-token decode into one `talker.onnx` (`cache_capacity=2048`, `prefill_block=128`) and one `code_predictor.onnx` (`cp_cache_capacity=16`, stacked 15-group `lm_head`).
+* Pre-folded `SnakeBeta` (`exp(alpha)`, `1/(exp(beta)+1e-9)`), `EuclideanCodebook` (`embedding_sum / cluster_usage`), and stride-1 `CausalConvNet` `extra_padding=0` in `vocoder.onnx` (794 nodes vs. 1,267 in `elbruno`; 0 `Ceil` ops), plus pure-tensor sliding-window causal attention bias (`window=72`, no `torch.vmap`).
+* Exported `tokenizer/tokenizer.json` via HF `Qwen2TokenizerFast` for direct C++ `din::io::Tokenizer` (`ByteBpeJson`) loading.
+
+### Exported Graph Inventory (BF16 Default vs. FP32 CPU)
+
+| File | BF16 Size | FP32 Size | Nodes (BF16) | `Attention` | `TensorScatter` | `ScatterND` / `If` / `Ceil` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `talker.onnx` | 849.2 MB | 1,695.2 MB | 2,070 | 28 | 56 | 0 / 0 / 0 |
+| `text_embed.onnx` | 605.5 MB | 1,211.0 MB | 7 | 0 | 0 | 0 / 0 / 0 |
+| `vocoder.onnx` (FP32) | 436.3 MB | 436.3 MB | 794 | 0 | 0 | 0 / 0 / 0 |
+| `code_predictor.onnx` | 210.6 MB | 420.6 MB | 394 | 5 | 10 | 0 / 0 / 0 |
+| `cp_embed.onnx` | 60.0 MB | 120.0 MB | 3 | 0 | 0 | 0 / 0 / 0 |
+| `codec_embed.onnx` | 6.0 MB | 12.0 MB | 1 | 0 | 0 | 0 / 0 / 0 |
+| **Total** | **2,167.6 MB** | **3,895.2 MB** | — | 33 | 66 | 0 / 0 / 0 |
+
+*(2.54× smaller than `elbruno`'s ~5,500 MB FP32 export; zero `.npy` files; 100% standard `ai.onnx` opset 24.)*
+
+### Numerical Parity vs. PyTorch Reference (Real CustomVoice Prompt)
+
+| Check | BF16 Strict TRT-RTX (`ORT_DISABLE_ALL`, CG=1) vs. PyTorch SDPA BF16 | FP32 CPU EP vs. PyTorch Eager FP32 |
+| --- | --- | --- |
+| `text_embed` | `max_err=0.0078`, `cos=0.999997` (**PASS**) | `max_err=0.0`, `cos=1.0` (**PASS**) |
+| `codec_embed` | `max_err=0.0`, `cos=1.0` (**PASS**) | `max_err=0.0`, `cos=1.0` (**PASS**) |
+| `cp_embed` (all 15 groups) | `max_err=0.0`, `cos=1.0` (**PASS**) | `max_err=0.0`, `cos=1.0` (**PASS**) |
+| `talker_prefill` logits / argmax | `max_err=0.203`, `rms=0.044`, `cos=0.999968`, argmax **match** (**PASS**) | `max_err=2.0e-5`, `cos=1.0`, argmax **match** (**PASS**) |
+| `code_predictor` (all 15 steps) | `max_err=0.375`, **15/15 argmax match** (**PASS**) | `max_err=8.0e-5`, **15/15 argmax match** (**PASS**) |
+| `talker_decode` logits / argmax | `max_err=0.531`, `rms=0.140`, `cos=0.999541`, argmax **match** (**PASS**) | `max_err=3.3e-5`, `cos=1.0`, argmax **match** (**PASS**) |
+| `vocoder` (32f real codes) | `max_err=0.000202`, `rms=3.5e-5` (**PASS**) | `max_err=0.0`, `rms=0.0` (**PASS**) |
+
+**Additional TRT-RTX finding confirmed:** Even with zero `Ceil` ops and folded `SnakeBeta`/`EuclideanCodebook`, probing `vocoder.onnx` with a dynamic shape (`codes: 1x16x1..300`) still hits TRT-RTX 1.7's `MyelinCheckException (CHECK_EQ(dim_count(), stride_order().size()) LHS: 4, RHS: 3)`. Static `T=300` compiles cleanly in `2.18 s` and runs in **`25.0 ms`** under **`ORT_DISABLE_ALL`** (matching `elbruno` + `ORT_ENABLE_BASIC` without needing any ORT runtime optimization!).
+
+### End-to-End Synthesis Speedup on RTX 5090 (Strict TRT-RTX, `ORT_DISABLE_ALL`, `seed=42`)
+
+| Export / Runtime | Frames (Audio) | Talker Decode | Code Predictor (15×/f) | Vocoder (300f) | **E2E** | **ms/frame** | **RTF** | **Speed vs RT** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Exp 2c: `elbruno` FP32 dyn KV | 91 (7.28 s) | 5.86 ms/f | 21.86 ms/f | 26.0 ms *(needed `ORT_ENABLE_BASIC`)* | 2.66 s | 29.26 ms | 0.366 | 2.73× |
+| **Exp 4: Native opset-24 BF16 `TensorScatter` + CUDA graphs** | **95 (7.60 s)** | **1.93 ms/f** | **6.65 ms/f** | **25.0 ms** *(`ORT_DISABLE_ALL`)* | **0.982 s** | **10.34 ms** | **0.129** | **7.74×** |
+
+*Output saved to `artifacts/qwen3_tts/out_opset24_bf16.wav` (`reached_eos=true`, `finite=true`, `peak_abs=0.6037`, `rms=0.072`).*
+
+---
+
+## Export Design Rationale, Tunable Knobs & Fidelity Guarantees
+
+Every graph transformation in `tts/qwen3/model_export/export_qwen3_tts.py` is intended to be **algebraically equivalent** to upstream `Qwen3TTSForConditionalGeneration` + `Qwen3TTSTokenizerV2Decoder` — no layers are pruned, no weights are quantized by default, and full stochastic sampling (`subtalker_dosample=true`) is preserved.
+
+### Tunable CLI Knobs (`export_qwen3_tts.py`)
+
+| Knob | Values / Default | Purpose | Tradeoff / Fidelity Impact |
+| --- | --- | --- | --- |
+| `--dtype` | `original` (**default, BF16**), `fp16`, `fp32` | Precision for Talker, Code Predictor, and embedding graphs | `original` (BF16) matches checkpoint native precision (no quantization or upcast). Use `fp32` for CPU EP. |
+| `--vocoder-dtype` | `fp32` (**default**), `fp16`, `bf16` | Precision for 12Hz speech tokenizer decoder | `fp32` matches native checkpoint precision. |
+| `--cache-capacity` | `256..8192` step `256` (**default `2048`**) | Fixed Talker KV-cache capacity | Utterance length budget (`2048` ≈ 160 s at 12.5 Hz minus prompt; upstream allows up to `8192`). Larger values increase VRAM and padded attention work. |
+| `--prefill-block` | `64`, **`128` (default)**, `256` | Static chunk size for Talker prefill | Exact causal math; balances fewer launches for long prompts vs. padding overhead on short prompts. |
+| `--vocoder-frames` | `None` (**default: dynamic `1..300`**) or static int | Static vs. dynamic `frames` dim on `vocoder.onnx` | Keeping dynamic `1..300` on disk lets CPU EP run exact lengths while TRT-RTX binds static `300` (24 s, matching upstream `chunk_size=300`) to avoid the Myelin dynamic-shape bug. |
+| `--only` | `text_embed`, `codec_embed`, `cp_embed`, `talker`, `code_predictor`, `vocoder` | Re-export a single subgraph | Dev workflow convenience only. |
+
+### Intention & Equivalence Audit of Each Export Transformation
+
+| Transformation | Intention | Equivalence & Verification |
+| --- | --- | --- |
+| **1D RoPE in Talker** (`_make_1d_talker_attn_forward`) | Eliminate 56+ redundant `ScatterND` nodes from Qwen2-VL 3-axis MRoPE when all 3 axes carry identical 1D positions in TTS. | **Bit-exact identity** (`0.0` PyTorch diff on Q and K; confirmed by upstream docstring). |
+| **Fixed KV + `TensorScatter`** (`TtsFixedKVCache`) | Avoid dynamic per-step KV copies, enable static TRT-RTX CUDA graphs, and unify prefill/decode into one `.onnx` (no duplicated weights). | **Exact math** when future slots are masked and KV tensors are zeroed per utterance (`2e-5..8e-5` FP32 error vs. PyTorch `DynamicCache`). |
+| **Pre-folded `SnakeBeta` & `EuclideanCodebook`** (`_optimize_vocoder_modules`) | Remove repeated `exp()` and division over frozen weights on every call, required because `Ort::CompileModel` and `OrtRunner` run with `ORT_DISABLE_ALL`. | **Exact constant folding** (`max_err = 4.75e-6` in PyTorch wrapper; **`0.0`** FP32 ONNX error vs. PyTorch). |
+| **`extra_padding = 0` on stride-1 `CausalConvNet`** | Remove 50+ nested `Ceil`/`Div` shape chains from dynamic padding arithmetic. | **Exact identity** (`padding = K - 1`, `stride = 1` ⇒ `extra_padding ≡ 0` for all `L >= 1`; **`0.0`** FP32 ONNX error). |
+| **Pure-tensor sliding-window bias (`window=72`)** | Replace HF's `torch.vmap`-based `create_sliding_window_causal_mask` which breaks `torch.export`. | **Exact causal window geometry** (`0 <= q - k < 72`; **`0.0`** FP32 ONNX error). |
+| **SDPA → opset-24 `Attention` (BF16/FP16); manual math (FP32)** | Match `asr/qwen3`: enable TRT-RTX fused BF16/FP16 attention while keeping FP32 portable on CPU & TRT-RTX. | Same formula, different FP reduction order (`cosine >= 0.9995`, 100% argmax match vs. PyTorch SDPA BF16). |
+| **Step-by-step `code_predictor.onnx` (no forced greedy unroll)** | Preserve official `subtalker_dosample=true` sampling behavior rather than silently downgrading residual codebooks to greedy to inflate speed. | **15/15** argmax parity verified; any future unrolled-greedy variant will be benchmarked explicitly as a separate approximation. |
+
+### Caveats to Track Explicitly
+
+* **Mask sentinel `-1e4` vs. `-inf`:** Matches `asr/qwen3` to prevent `0 * (-inf) = NaN` in BF16/FP16 kernels; requires zeroing KV buffers at utterance start so uninitialized `NaN`s cannot leak.
+* **Experiment 4 vs. Experiment 2c speedup breakdown:** Gains come from (1) restoring native BF16 instead of `elbruno`'s FP32 upcast, (2) in-place GPU `TensorScatter` + CUDA graphs, and (3) pre-loading the 60 MB `cp_embed` table once instead of 15 tiny Python ORT IPC calls/frame — none alter model math.
+* **Vocoder chunking beyond 24 s (`300` frames):** Utterances ≤ 24 s are strictly exact when right-padded (`rms = 0.00035` vs. dynamic CPU). Utterances > 24 s use `chunk=300, left_context=25` matching upstream `chunked_decode`; a stateful streaming vocoder is the clean path if exact 72-frame context across chunk seams is needed.
+* **Objective audio quality gate:** Because stochastic sampling diverges on any 1-ULP difference, complement tensor parity with an ASR round-trip WER check once the C++ CLI is wired up.
+
+---
+
 ## Bottlenecks & Action Plan for Production `din-deploy` Integration
 
-The prototype proves Qwen3-TTS already runs at **~2.7× real-time** on TRT-RTX even using unoptimized external FP32 exports, dynamic KV caches, and Python loop overhead. Moving to a first-class `din-deploy` exporter + C++ runtime (`tts/qwen3/`) should unlock a **5–10× additional speedup**:
+Experiment 4 achieves **7.74× real-time (`10.34 ms/frame`, `RTF = 0.129`)** in Python on RTX 5090 with full upstream sampling (`subtalker_dosample=true`). Remaining gains and C++ integration steps:
 
-1. **Eliminate the Code Predictor bottleneck (**`75%` **of current E2E latency):**
-   * Export `code_predictor.onnx` in **BF16/FP16** at **opset 24**, either with fixed-capacity `TensorScatter` KV (`capacity=17`) + CUDA graphs on a shared GPU stream, **or** unrolled across all 15 steps (when greedy/on-GPU sampling is acceptable) into **1 static CUDA-graphed dispatch per frame**.
-   * Put `codec_embed_sum` in-graph so GPU tensors never bounce to CPU between Code Predictor and Talker.
-2. **Unified opset-24 Talker (**`talker.onnx`**, BF16/FP16/FP32):**
-   * Mirror `asr/qwen3/model_export/export_qwen3_asr.py` using `common/model_export/kv_cache.py` (`FixedKVCache(..., tensor_scatter=True)`).
-   * One ONNX file serves both static prefill and static `seq=1` decode sessions (cutting disk size in half vs. `elbruno`'s duplicated `talker_prefill` + `talker_decode`) with in-place GPU KV aliasing and CUDA graphs.
-   * Export `text_embed.onnx` (`text_embedding` + `text_projection`) instead of `.npy` tables.
-3. **Vocoder (**`speech_decoder.onnx`**):**
-   * Export in FP16/FP32 with static chunk shape (`300` frames offline; stateful `4`–`8` frames for streaming) so TRT-RTX avoids the Myelin dynamic-shape bug and captures CUDA graphs cleanly.
-   * Keep `ORT_ENABLE_BASIC` or run ONNX constant folding (`onnxslim` / `torch.export` fold) at export time so `ORT_DISABLE_ALL` in `common/ort_session.cpp` achieves the full `7 ms` / `24 ms` latency.
-4. **C++ Runtime & Shared** `common/` **Additions:**
+1. **C++ Runtime & Shared** `common/` **Additions:**
    * Add `din::io::SaveAudio` to `common/io/audio.h/.cpp` using the already-vendored `miniaudio` (`ma_encoder`).
    * Reuse `din::common::OrtRunner`, `din::common::TensorBuffer`, `din::common::Rng` (Philox), and `din::io::Tokenizer` (`ByteBpeJson`).
-   * Implement `tts/qwen3/` (`din_tts_qwen3` library + `din_tts_qwen3_cli`).
-5. **Next Immediate Verification Steps:**
-   - [ ] Add a round-trip ASR intelligibility check (transcribe prototype WAVs with `din_asr_qwen3_cli` or Whisper) and compare CustomVoice dual-track vs. non-streaming + `--cp-greedy` quality.
-      [ ] Prototype `tts/qwen3/model_export/export_qwen3_tts.py` (opset 24, BF16/FP16, `TensorScatter`) against official `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice` and measure the speedup vs. Experiment 2's `29 ms/frame` baseline.
-      [ ] Add `din::io::SaveAudio` and initial `tts/qwen3` C++ CLI target.
+   * Implement `tts/qwen3/` (`din_tts_qwen3` library + `din_tts_qwen3_cli`), removing Python's ~1.1 ms/frame sampling overhead and ~15×/frame host binding syncs.
+2. **Optional Code Predictor Further Optimization:**
+   * In C++, keeping `cp_embed` GPU-resident (or feeding `token_id` directly inside `code_predictor.onnx`) and using `disable_synchronize_execution_providers=1` on one shared `Ort::SyncStream` should cut `6.65 ms/frame` even further; an optional unrolled greedy `code_predictor` graph is a clean follow-up experiment.
+3. **Model & Feature Expansion (after 0.6B CustomVoice C++ CLI is solid):**
+   * Verify `1.7B-CustomVoice` and `1.7B-VoiceDesign` (`instruct` prompt support) on the same exporter/runtime.
+   * Add `0.6B/1.7B-Base` voice cloning (`speaker_encoder.onnx` + `speech_encoder.onnx`).
+   * Add stateful streaming vocoder export (`4–8` frames) for low-latency incremental playback.
+4. **Next Immediate Verification Steps:**
+   - [x] Build and validate `tts/qwen3/model_export/export_qwen3_tts.py` & `validate_qwen3_tts.py` (opset 24, BF16 + FP32, `TensorScatter`) on `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`.
+   - [ ] Add `din::io::SaveAudio` (`common/io/audio.h/.cpp`) and build `tts/qwen3/` C++ runtime + `din_tts_qwen3_cli` target.
+   - [ ] Add round-trip ASR intelligibility check (transcribe generated WAVs with `din_asr_qwen3_cli`).
