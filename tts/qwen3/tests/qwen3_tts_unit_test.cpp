@@ -57,6 +57,37 @@ void TestSamplingDeterminism()
     }
 }
 
+void TestTopPNucleusBoundary()
+{
+    using namespace din::tts::qwen3::detail;
+    SamplingScratch scratch;
+
+    // Probabilities 0.5 / 0.3 / 0.2 with top_p=0.7: HF TopPLogitsWarper keeps {0.5, 0.3}
+    // because the 0.3 token is what pushes the cumulative total past 0.7.
+    const std::vector<float> logits_interior{std::log(0.5f), std::log(0.3f), std::log(0.2f)};
+    SamplerRng rng_interior(7);
+    int counts[3] = {0, 0, 0};
+    for (int i = 0; i < 500; ++i)
+    {
+        const auto tok = SampleToken(logits_interior, rng_interior, 1.0f, 0, 0.7f, false, scratch);
+        Check(tok >= 0 && tok < 3, "Sampled token out of bounds");
+        ++counts[tok];
+    }
+    Check(counts[0] > 0, "Top-1 token (p=0.5) must be kept at top_p=0.7");
+    Check(counts[1] > 0, "Boundary-crossing token (p=0.3) must be kept at top_p=0.7");
+    Check(counts[2] == 0, "Tail token (p=0.2) must be excluded at top_p=0.7");
+
+    // Probabilities 0.7 / 0.2 / 0.1 with top_p=0.7: cumulative total already reaches 0.7
+    // after token 0, so only token 0 should be kept.
+    const std::vector<float> logits_exact{std::log(0.7f), std::log(0.2f), std::log(0.1f)};
+    SamplerRng rng_exact(11);
+    for (int i = 0; i < 100; ++i)
+    {
+        const auto tok = SampleToken(logits_exact, rng_exact, 1.0f, 0, 0.7f, false, scratch);
+        Check(tok == 0, "Only token 0 should be kept when its probability already reaches top_p=0.7");
+    }
+}
+
 void TestSaveLoadAudioRoundTrip()
 {
     din::io::Audio orig;
@@ -86,6 +117,7 @@ int main()
     {
         TestSuppressionAndPenalty();
         TestSamplingDeterminism();
+        TestTopPNucleusBoundary();
         TestSaveLoadAudioRoundTrip();
         std::cout << "Qwen3-TTS unit tests passed\n";
         return 0;

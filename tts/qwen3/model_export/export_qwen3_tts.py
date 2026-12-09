@@ -68,12 +68,14 @@ def import_qwen_tts_12hz():
     from qwen_tts.core.tokenizer_12hz.modeling_qwen3_tts_tokenizer_v2 import (
         EuclideanCodebook,
         Qwen3TTSTokenizerV2CausalConvNet,
+        Qwen3TTSTokenizerV2Model,
         SnakeBeta,
     )
 
     return (
         Qwen3TTSForConditionalGeneration,
         apply_rotary_pos_emb,
+        Qwen3TTSTokenizerV2Model,
         EuclideanCodebook,
         Qwen3TTSTokenizerV2CausalConvNet,
         SnakeBeta,
@@ -487,11 +489,9 @@ def export_code_predictor(model, output: Path):
 
 
 @torch.inference_mode()
-def export_vocoder(model, output: Path, vocoder_dtype: str, static_frames: int | None, cls_tuple):
+def export_vocoder(speech_tok, output: Path, static_frames: int | None, cls_tuple):
     EuclideanCodebook, CausalConvNet, SnakeBeta = cls_tuple
-    speech_dec = model.speech_tokenizer.model.decoder
-    target_dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[vocoder_dtype]
-    speech_dec = speech_dec.to(dtype=target_dtype).eval()
+    speech_dec = speech_tok.decoder.eval()
     wrapper = VocoderDecoder(speech_dec, EuclideanCodebook, CausalConvNet, SnakeBeta).eval()
 
     num_q = speech_dec.config.num_quantizers
@@ -522,7 +522,7 @@ def resolve_checkpoint(model_id_or_path: str, revision: str | None, download_dir
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="HF model ID or local checkpoint directory")
+    parser.add_argument("--model", help=f"HF model ID or local checkpoint directory (default: {DEFAULT_MODEL})")
     parser.add_argument("--revision", help="Optional HF revision or commit")
     parser.add_argument("--download-dir", type=Path, help="Local cache directory for HF checkpoint download")
     parser.add_argument("--output", type=Path, help="Output ONNX artifact directory")
@@ -541,34 +541,71 @@ def main():
     args = parser.parse_args()
 
     precision = "bf16" if args.dtype == "original" else args.dtype
-    tag = Path(args.model).name.lower().replace("qwen3-tts-12hz-", "")
-    args.output = args.output or Path(f"artifacts/qwen3_tts/{tag}-onnx-{precision}")
+    default_tag = Path(args.model or DEFAULT_MODEL).name.lower().replace("qwen3-tts-12hz-", "")
+    args.output = args.output or Path(f"artifacts/qwen3_tts/{default_tag}-onnx-{precision}")
+
+    metadata_path = args.output / "metadata.json"
+    existing = json.loads(metadata_path.read_text(encoding="utf-8")) if args.only and metadata_path.exists() else {}
+    existing_source = existing.get("source", {})
+    args.model = args.model or existing_source.get("model") or DEFAULT_MODEL
+    args.revision = args.revision if args.revision is not None else existing_source.get("revision")
+
+    if existing:
+        if existing_source.get("model") != args.model or existing_source.get("revision") != args.revision:
+            parser.error("Partial export (--only) requires the original checkpoint and revision; use a new --output")
+        requested_dtype = {"original": "bfloat16", "fp16": "float16", "fp32": "float32"}[args.dtype]
+        if args.only != "vocoder" and existing.get("dtype") != requested_dtype:
+            parser.error(
+                f"Partial export (--only {args.only}) requires matching --dtype ({existing.get('dtype')}); "
+                "use a new --output directory to change precision"
+            )
+
     args.output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(args.threads)
 
     (
         Qwen3TTSForConditionalGeneration,
         apply_rotary_pos_emb,
+        Qwen3TTSTokenizerV2Model,
         EuclideanCodebook,
         CausalConvNet,
         SnakeBeta,
     ) = import_qwen_tts_12hz()
 
     ckpt_dir = resolve_checkpoint(args.model, args.revision, args.download_dir)
-    torch_dtype = {"original": "auto", "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
-    model = Qwen3TTSForConditionalGeneration.from_pretrained(
-        ckpt_dir,
-        dtype=torch_dtype,
-        attn_implementation="eager",
-    ).eval()
+    need_talker = args.only != "vocoder" or not existing
+    need_vocoder = args.only in (None, "vocoder") or not existing
 
-    cfg = model.config
-    if cfg.tts_model_type != "custom_voice":
-        print(f"Warning: tested primarily on custom_voice; exporting tts_model_type={cfg.tts_model_type}", flush=True)
+    model = None
+    if need_talker:
+        torch_dtype = {"original": "auto", "fp16": torch.float16, "fp32": torch.float32}[args.dtype]
+        model = Qwen3TTSForConditionalGeneration.from_pretrained(
+            ckpt_dir,
+            dtype=torch_dtype,
+            attn_implementation="eager",
+        ).eval()
+        if model.config.tts_model_type != "custom_voice":
+            print(
+                f"Warning: tested primarily on custom_voice; exporting tts_model_type={model.config.tts_model_type}",
+                flush=True,
+            )
+
+    # Load the 12Hz speech tokenizer independently at its own precision so --dtype fp16
+    # does not silently truncate the native FP32 vocoder weights before upcasting.
+    speech_tok = None
+    vocoder_dtype_name = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}[args.vocoder_dtype]
+    if need_vocoder:
+        vocoder_torch_dtype = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[args.vocoder_dtype]
+        speech_tok = Qwen3TTSTokenizerV2Model.from_pretrained(
+            ckpt_dir / "speech_tokenizer",
+            dtype=vocoder_torch_dtype,
+            attn_implementation="eager",
+        ).eval()
 
     # Save HF fast tokenizer (including tokenizer.json for C++ din::io::Tokenizer ByteBpeJson).
-    tokenizer = AutoTokenizer.from_pretrained(ckpt_dir)
-    tokenizer.save_pretrained(args.output / "tokenizer")
+    if args.only is None or not (args.output / "tokenizer/tokenizer.json").exists():
+        tokenizer = AutoTokenizer.from_pretrained(ckpt_dir)
+        tokenizer.save_pretrained(args.output / "tokenizer")
 
     if args.only in (None, "text_embed"):
         export_text_embed(model, args.output)
@@ -582,83 +619,104 @@ def main():
         export_code_predictor(model, args.output)
     if args.only in (None, "vocoder"):
         export_vocoder(
-            model,
+            speech_tok,
             args.output,
-            args.vocoder_dtype,
             args.vocoder_frames,
             (EuclideanCodebook, CausalConvNet, SnakeBeta),
         )
 
-    tc = cfg.talker_config
-    cp = tc.code_predictor_config
-    dc = model.speech_tokenizer.model.config.decoder_config
-    gen_cfg_path = ckpt_dir / "generation_config.json"
-    gen_cfg = json.loads(gen_cfg_path.read_text(encoding="utf-8")) if gen_cfg_path.exists() else {}
+    if args.only and existing:
+        # Preserve metadata for untouched graphs; update only fields owned by the re-exported graph.
+        metadata = dict(existing)
+        if args.only == "talker":
+            metadata["cache_capacity"] = args.cache_capacity
+            metadata["prefill_block"] = args.prefill_block
+            metadata["dtype"] = str(model.dtype).removeprefix("torch.")
+        elif args.only == "vocoder":
+            dc = speech_tok.config.decoder_config
+            metadata["vocoder_dtype"] = vocoder_dtype_name
+            metadata["vocoder_static_frames"] = args.vocoder_frames
+            metadata["upsample_rate"] = int(speech_tok.decoder.total_upsample)
+            metadata["vocoder_config"] = {
+                "num_quantizers": dc.num_quantizers,
+                "sliding_window": dc.sliding_window,
+                "upsample_rates": list(dc.upsample_rates),
+                "upsampling_ratios": list(dc.upsampling_ratios),
+            }
+        metadata["torch"] = torch.__version__
+        metadata["transformers"] = transformers.__version__
+    else:
+        cfg = model.config
+        tc = cfg.talker_config
+        cp = tc.code_predictor_config
+        dc = speech_tok.config.decoder_config
+        gen_cfg_path = ckpt_dir / "generation_config.json"
+        gen_cfg = json.loads(gen_cfg_path.read_text(encoding="utf-8")) if gen_cfg_path.exists() else {}
 
-    metadata = {
-        "format_version": FORMAT_VERSION,
-        "task": "tts",
-        "tts_model_type": cfg.tts_model_type,
-        "tts_model_size": cfg.tts_model_size,
-        "tokenizer_type": cfg.tokenizer_type,
-        "dtype": str(model.dtype).removeprefix("torch."),
-        "vocoder_dtype": {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}[args.vocoder_dtype],
-        "vocoder_static_frames": args.vocoder_frames,
-        "opset": 24,
-        "batch_size": 1,
-        "cache_capacity": args.cache_capacity,
-        "prefill_block": args.prefill_block,
-        "cp_cache_capacity": cp.num_code_groups,
-        "sample_rate": 24000,
-        "upsample_rate": int(model.speech_tokenizer.model.decoder.total_upsample),
-        "talker_config": {
-            "hidden_size": tc.hidden_size,
-            "text_hidden_size": tc.text_hidden_size,
-            "vocab_size": tc.vocab_size,
-            "text_vocab_size": tc.text_vocab_size,
-            "num_hidden_layers": tc.num_hidden_layers,
-            "num_attention_heads": tc.num_attention_heads,
-            "num_key_value_heads": tc.num_key_value_heads,
-            "head_dim": tc.head_dim,
-            "num_code_groups": tc.num_code_groups,
-            "codec_eos_token_id": tc.codec_eos_token_id,
-            "codec_think_id": tc.codec_think_id,
-            "codec_nothink_id": tc.codec_nothink_id,
-            "codec_think_bos_id": tc.codec_think_bos_id,
-            "codec_think_eos_id": tc.codec_think_eos_id,
-            "codec_pad_id": tc.codec_pad_id,
-            "codec_bos_id": tc.codec_bos_id,
-        },
-        "code_predictor_config": {
-            "hidden_size": cp.hidden_size,
-            "vocab_size": cp.vocab_size,
-            "num_hidden_layers": cp.num_hidden_layers,
-            "num_attention_heads": cp.num_attention_heads,
-            "num_key_value_heads": cp.num_key_value_heads,
-            "head_dim": cp.head_dim,
-            "num_code_groups": cp.num_code_groups,
-        },
-        "vocoder_config": {
-            "num_quantizers": dc.num_quantizers,
-            "sliding_window": dc.sliding_window,
-            "upsample_rates": list(dc.upsample_rates),
-            "upsampling_ratios": list(dc.upsampling_ratios),
-        },
-        "special_tokens": {
-            "im_start_token_id": cfg.im_start_token_id,
-            "im_end_token_id": cfg.im_end_token_id,
-            "tts_pad_token_id": cfg.tts_pad_token_id,
-            "tts_bos_token_id": cfg.tts_bos_token_id,
-            "tts_eos_token_id": cfg.tts_eos_token_id,
-        },
-        "speaker_ids": dict(tc.spk_id or {}),
-        "speaker_dialect": dict(tc.spk_is_dialect or {}),
-        "language_ids": dict(tc.codec_language_id or {}),
-        "generation_defaults": gen_cfg,
-        "torch": torch.__version__,
-        "transformers": transformers.__version__,
-        "source": {"model": args.model, "revision": args.revision},
-    }
+        metadata = {
+            "format_version": FORMAT_VERSION,
+            "task": "tts",
+            "tts_model_type": cfg.tts_model_type,
+            "tts_model_size": cfg.tts_model_size,
+            "tokenizer_type": cfg.tokenizer_type,
+            "dtype": str(model.dtype).removeprefix("torch."),
+            "vocoder_dtype": vocoder_dtype_name,
+            "vocoder_static_frames": args.vocoder_frames,
+            "opset": 24,
+            "batch_size": 1,
+            "cache_capacity": args.cache_capacity,
+            "prefill_block": args.prefill_block,
+            "cp_cache_capacity": cp.num_code_groups,
+            "sample_rate": 24000,
+            "upsample_rate": int(speech_tok.decoder.total_upsample),
+            "talker_config": {
+                "hidden_size": tc.hidden_size,
+                "text_hidden_size": tc.text_hidden_size,
+                "vocab_size": tc.vocab_size,
+                "text_vocab_size": tc.text_vocab_size,
+                "num_hidden_layers": tc.num_hidden_layers,
+                "num_attention_heads": tc.num_attention_heads,
+                "num_key_value_heads": tc.num_key_value_heads,
+                "head_dim": tc.head_dim,
+                "num_code_groups": tc.num_code_groups,
+                "codec_eos_token_id": tc.codec_eos_token_id,
+                "codec_think_id": tc.codec_think_id,
+                "codec_nothink_id": tc.codec_nothink_id,
+                "codec_think_bos_id": tc.codec_think_bos_id,
+                "codec_think_eos_id": tc.codec_think_eos_id,
+                "codec_pad_id": tc.codec_pad_id,
+                "codec_bos_id": tc.codec_bos_id,
+            },
+            "code_predictor_config": {
+                "hidden_size": cp.hidden_size,
+                "vocab_size": cp.vocab_size,
+                "num_hidden_layers": cp.num_hidden_layers,
+                "num_attention_heads": cp.num_attention_heads,
+                "num_key_value_heads": cp.num_key_value_heads,
+                "head_dim": cp.head_dim,
+                "num_code_groups": cp.num_code_groups,
+            },
+            "vocoder_config": {
+                "num_quantizers": dc.num_quantizers,
+                "sliding_window": dc.sliding_window,
+                "upsample_rates": list(dc.upsample_rates),
+                "upsampling_ratios": list(dc.upsampling_ratios),
+            },
+            "special_tokens": {
+                "im_start_token_id": cfg.im_start_token_id,
+                "im_end_token_id": cfg.im_end_token_id,
+                "tts_pad_token_id": cfg.tts_pad_token_id,
+                "tts_bos_token_id": cfg.tts_bos_token_id,
+                "tts_eos_token_id": cfg.tts_eos_token_id,
+            },
+            "speaker_ids": dict(tc.spk_id or {}),
+            "speaker_dialect": dict(tc.spk_is_dialect or {}),
+            "language_ids": dict(tc.codec_language_id or {}),
+            "generation_defaults": gen_cfg,
+            "torch": torch.__version__,
+            "transformers": transformers.__version__,
+            "source": {"model": args.model, "revision": args.revision},
+        }
     save_metadata(args.output, metadata)
     print(f"Wrote metadata to {args.output / 'metadata.json'}", flush=True)
 

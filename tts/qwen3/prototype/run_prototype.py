@@ -102,8 +102,8 @@ def sample_token(
     if 0.0 < top_p < 1.0:
         order = np.argsort(probs)[::-1]
         sorted_probs = probs[order]
-        cum = np.cumsum(sorted_probs)
-        keep = cum <= top_p
+        cum_before = np.cumsum(sorted_probs) - sorted_probs
+        keep = cum_before < top_p
         keep[0] = True
         filtered = np.zeros_like(probs)
         filtered[order[keep]] = sorted_probs[keep]

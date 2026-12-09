@@ -131,7 +131,8 @@ inline int64_t SampleToken(std::span<const float> logits, SamplerRng& rng, float
 
     if (top_p > 0.0f && top_p < 1.0f)
     {
-        // Sort candidate slice descending by probability, keep prefix with cum <= top_p (always keeping top-1).
+        // Sort candidate slice descending by probability, keeping tokens while the running
+        // total *before* adding each token is still below top_p (matches HF TopPLogitsWarper).
         std::vector<size_t> order(candidate_count);
         std::iota(order.begin(), order.end(), 0);
         std::sort(order.begin(), order.end(),
@@ -144,17 +145,12 @@ inline int64_t SampleToken(std::span<const float> logits, SamplerRng& rng, float
         size_t kept = 0;
         for (size_t rank = 0; rank < candidate_count; ++rank)
         {
+            if (rank > 0 && cum >= static_cast<double>(top_p))
+                break;
             const double p = scratch.probs[order[rank]];
             cum += p;
-            if (rank == 0 || cum <= static_cast<double>(top_p))
-            {
-                kept_sum += p;
-                kept = rank + 1;
-            }
-            else
-            {
-                break;
-            }
+            kept_sum += p;
+            kept = rank + 1;
         }
         const double u = rng.NextUnit() * kept_sum;
         double acc = 0.0;

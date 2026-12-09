@@ -158,7 +158,8 @@ def sample_token(
     if 0.0 < top_p < 1.0:
         order = np.argsort(probs)[::-1]
         sp = probs[order]
-        keep = np.cumsum(sp) <= top_p
+        cum_before = np.cumsum(sp) - sp
+        keep = cum_before < top_p
         keep[0] = True
         filtered = np.zeros_like(probs)
         filtered[order[keep]] = sp[keep]
@@ -749,7 +750,7 @@ class OnnxTtsRunner:
 
 @torch.inference_mode()
 def validate_parity(runner: OnnxTtsRunner, ckpt_dir: Path, atol: float, vocoder_atol: float) -> dict:
-    Qwen3TTSForConditionalGeneration, *_ = import_qwen_tts_12hz()
+    Qwen3TTSForConditionalGeneration, _, Qwen3TTSTokenizerV2Model, *_ = import_qwen_tts_12hz()
     ref_dtype = DTYPE_TO_TORCH[runner.dtype_name]
     ref_attn = "eager" if ref_dtype == torch.float32 else "sdpa"
     ref = Qwen3TTSForConditionalGeneration.from_pretrained(
@@ -889,9 +890,14 @@ def validate_parity(runner: OnnxTtsRunner, ckpt_dir: Path, atol: float, vocoder_
         "passed": int(act_dec_logits.argmax(-1)) == int(exp_dec_logits.argmax(-1))
     }
 
-    # 7. vocoder on repeated real frame codes vs eager PyTorch FP32 decoder
+    # 7. vocoder on repeated real frame codes vs eager PyTorch decoder at native vocoder_dtype
+    ref_tok = Qwen3TTSTokenizerV2Model.from_pretrained(
+        ckpt_dir / "speech_tokenizer",
+        dtype=DTYPE_TO_TORCH[runner.vocoder_dtype],
+        attn_implementation="eager",
+    ).eval()
     codes = np.tile(np.array(frame_codes, dtype=np.int64)[None, :, None], (1, 1, 32))
-    exp_wav = ref.speech_tokenizer.model.decoder(torch.from_numpy(codes)).reshape(-1)
+    exp_wav = ref_tok.decoder(torch.from_numpy(codes)).reshape(-1)
     act_wav = torch.from_numpy(runner.decode_vocoder(codes))
     checks["vocoder_32f"] = compare(act_wav, exp_wav, vocoder_atol)
 
