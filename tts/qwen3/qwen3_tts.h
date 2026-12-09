@@ -42,8 +42,8 @@ struct SynthesisRequest
     std::string text;
     std::string speaker = "ryan";
     std::string language = "english";
-    int max_new_tokens = 2048;        // 12.5 Hz frames (2048 = 163.84 s), clamped by cache_capacity.
-    bool non_streaming_mode = false;  // false = upstream dual-track prompt default.
+    int max_new_tokens = 2048;       // 12.5 Hz frames (2048 = 163.84 s), clamped by cache_capacity.
+    bool non_streaming_mode = true;  // true = matches upstream generate_custom_voice() default.
     SamplingConfig sampling{};
 };
 

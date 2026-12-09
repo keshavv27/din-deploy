@@ -239,6 +239,38 @@ Every graph transformation in `tts/qwen3/model_export/export_qwen3_tts.py` is in
 
 ---
 
+## Experiment 6 — ASR Round-Trip Intelligibility & Pause Analysis (C++ TRT-RTX vs. Official PyTorch)
+
+**Date:** 2026-12-09  
+**Script:** `tts/qwen3/eval/asr_roundtrip.py`  
+**ASR Verifier:** `openai/whisper-small` (independent recognizer, matching `Arm/qwen3-tts` protocol)  
+**Prompt Suite (6 prompts × 2 seeds on C++, 6 prompts × 1 seed on PyTorch CPU reference):** `clean_short`, `pauses_clauses` (5 punctuation boundaries), `pauses_question`, `word_ctx_a` / `word_ctx_b` (same 4 target words in different sentence frames), and `numbers_contractions` (`24 kilohertz`, `16 codebooks`, `9 preset voices`, speaker `serena`).
+
+### Controlled 4-Way Comparison + Sampling Ablations
+
+| Mode | Sampling | Clips | Mean WER | Median WER | Mean CER | EOS Rate | Mean WPS | Mean Internal Pauses | Mean Max Pause |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pytorch_nonstream` *(upstream default)* | `T=0.9, k=50, p=1.0` | 6 | 14.5% | **0.0%** | 9.7% | 100% | 1.88 | 1.00 | 255.0 ms |
+| `cpp_nonstream` (TRT-RTX BF16) | `T=0.9, k=50, p=1.0` | 12 | **12.6%** | **0.0%** | **4.5%** | 100% | 1.96 | **1.50** | **238.3 ms** |
+| `pytorch_stream` (`non_streaming=False`) | `T=0.9, k=50, p=1.0` | 6 | 6.2% | **0.0%** | 2.7% | 100% | 1.82 | 0.67 | 170.0 ms |
+| `cpp_stream` (TRT-RTX BF16) | `T=0.9, k=50, p=1.0` | 12 | 9.2% | **0.0%** | 3.2% | 100% | 1.87 | 0.92 | 175.8 ms |
+| `cpp_nonstream` (lower temp + top-p) | `T=0.7, k=50, p=0.9` | 12 | **8.3%** | **0.0%** | 4.3% | 100% | 1.88 | 1.08 | 186.7 ms |
+| `cpp_nonstream` (`--cp-greedy`) | `T=0.9, cp=greedy` | 12 | 9.8% | **0.0%** | 4.1% | 100% | 1.94 | **0.75** | **117.5 ms** |
+
+### Key Diagnostic Findings
+
+1. **Root cause of awkward/missing pauses — `non_streaming_mode` default mismatch (fixed):**
+   * Upstream `Qwen3TTSModel.generate_custom_voice()` (`qwen3_tts_model.py:738`) defaults to **`non_streaming_mode = True`** (full text visible in prefill), whereas our initial C++ CLI defaulted to `false` (dual-track streaming: 1 text token per 80 ms frame, blind to upcoming commas/periods).
+   * On `pauses_clauses` (5 punctuation marks), `cpp_nonstream` produced all 5 natural clause pauses (`[400, 680, 470, 570, 340] ms`), whereas both `pytorch_stream` (`13.28 s`, `[150] ms`) and `cpp_stream` (`11.20 s`, `[160] ms`) stretched syllables and dropped pauses.
+   * **Fix applied:** Changed `SynthesisRequest::non_streaming_mode` default to `true` (matching upstream `generate_custom_voice`), with `--streaming-prompt` to opt into dual-track mode.
+2. **C++ TRT-RTX BF16 parity with official PyTorch reference confirmed:**
+   * On `pauses_clauses`, `pauses_question`, `word_ctx_a`, and `word_ctx_b` (normal English words in varied contexts), **both PyTorch and C++ achieved `0.0%` WER across 100% of clips**.
+   * Both PyTorch and C++ struggled identically on bare ASCII digits (`"16 codebooks"`) when spoken by Chinese-native speaker `serena` (code-switching `"16"` toward Mandarin `"shí-liù"` → Whisper heard `"shizhi codebooks"` on C++ and `"far-sik tho the purse"` on PyTorch), and on OOV tech jargon/acronyms (`"Qwen 3"` → Whisper spelled `"Quinn 3"`, `"Vibe-coded"` / `"TensorRT RTX EP"`). That behavior is intrinsic to the 0.6B CustomVoice checkpoint + `T=0.9` sampling, not a runtime bug.
+3. **`--cp-greedy` degrades pause naturalness:** Halved mean internal pauses (`1.50 → 0.75`) and max pause duration (`238 ms → 118 ms`), confirming upstream `subtalker_dosample=true` should remain the default.
+4. **Tighter sampling (`--temperature 0.7 --top-p 0.9`):** Reduced mean WER on `cpp_nonstream` (`12.6% → 8.3%`) while preserving full clause pauses (`[660, 640, 290, 660, 810] ms`).
+
+---
+
 ## Bottlenecks & Action Plan for Production `din-deploy` Integration
 
 Experiment 5 delivers **10.93× real-time (`7.32 ms/frame`, `RTF = 0.0915`)** natively in C++ on RTX 5090 with full upstream sampling (`subtalker_dosample=true`) and zero external plugins. Remaining optimization & feature milestones:
@@ -246,13 +278,13 @@ Experiment 5 delivers **10.93× real-time (`7.32 ms/frame`, `RTF = 0.0915`)** na
 1. **Optional Code Predictor Further Optimization (`73%` of C++ E2E time):**
    * `code_predictor` currently does 15 host↔device round-trips per frame (`0.36 ms/step × 15 = 5.36 ms/frame`). Next options to explore:
      * Keep `cp_embed` lookup inside `code_predictor.onnx` / on-device to cut H2D embedding upload per step.
-     * Evaluate an optional unrolled greedy `code_predictor` graph (1 dispatch/frame vs. 15) alongside an objective WER + subjective listening comparison against `subtalker_dosample=true`.
+     * Note from Exp 6: greedy Code Predictor (`--cp-greedy`) noticeably flattens pauses (`1.50 → 0.75` pauses/clip), so keeping sampled Code Predictor (or on-GPU sampling) is preferable for quality.
 2. **Model & Feature Expansion:**
-   * Verify `1.7B-CustomVoice` and `1.7B-VoiceDesign` (`instruct` prompt support) on `export_qwen3_tts.py` + `din_tts_qwen3_cli`.
+   * Verify `1.7B-CustomVoice` and `1.7B-VoiceDesign` (`instruct` prompt support) on `export_qwen3_tts.py` + `din_tts_qwen3_cli` (1.7B is also expected to handle tricky acronyms/digits much better than 0.6B).
    * Add `0.6B/1.7B-Base` voice cloning (`speaker_encoder.onnx` + `speech_encoder.onnx`).
    * Add stateful streaming vocoder export (`4–8` frames) + streaming PCM stdout mode (`--stream`) for low-latency incremental playback.
 3. **Next Verification Steps:**
    - [x] Build and validate `tts/qwen3/model_export/export_qwen3_tts.py` & `validate_qwen3_tts.py` (opset 24, BF16 + FP32, `TensorScatter`) on `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`.
    - [x] Add `din::io::SaveAudio` (`common/io/audio.h/.cpp`) and build `tts/qwen3/` C++ runtime + `din_tts_qwen3_cli` + unit tests.
-   - [ ] Add round-trip ASR intelligibility check (transcribe generated WAVs with `din_asr_qwen3_cli`).
+   - [x] Build and run ASR round-trip intelligibility & pause-structure evaluation (`tts/qwen3/eval/asr_roundtrip.py`, Whisper-small) comparing C++ TRT-RTX vs. official PyTorch.
    - [ ] Update top-level `README.md` supported models table once ready to merge.

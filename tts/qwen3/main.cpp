@@ -40,7 +40,12 @@ int main(int argc, char** argv)
         parser.add_argument("--cp-top-p").default_value(req.sampling.cp_top_p).scan<'g', float>();
         parser.add_argument("--greedy").flag().help("Use greedy decoding for Talker and Code Predictor");
         parser.add_argument("--cp-greedy").flag().help("Use greedy decoding for Code Predictor only");
-        parser.add_argument("--non-streaming").flag().help("Use non-streaming prompt layout");
+        parser.add_argument("--streaming-prompt")
+            .flag()
+            .help("Use dual-track streaming prompt layout (default: non-streaming, matching upstream generate_custom_voice)");
+        parser.add_argument("--non-streaming")
+            .flag()
+            .help("Use non-streaming prompt layout (default; kept for compatibility)");
         parser.add_argument("--vocoder-chunk-frames").default_value(config.vocoder_chunk_frames).scan<'i', int>();
         parser.add_argument("--vocoder-left-context").default_value(config.vocoder_left_context).scan<'i', int>();
         parser.add_argument("--no-cuda-graph").flag().help("Disable CUDA graph capture on TRT-RTX");
@@ -74,7 +79,9 @@ int main(int argc, char** argv)
         req.speaker = parser.get<std::string>("--speaker");
         req.language = parser.get<std::string>("--lang-id");
         req.max_new_tokens = parser.get<int>("--max-new-tokens");
-        req.non_streaming_mode = parser.get<bool>("--non-streaming");
+        if (parser.get<bool>("--streaming-prompt") && parser.get<bool>("--non-streaming"))
+            throw std::invalid_argument("Specify at most one of --streaming-prompt or --non-streaming");
+        req.non_streaming_mode = !parser.get<bool>("--streaming-prompt");
         req.sampling.seed = parser.get<uint64_t>("--seed");
         req.sampling.temperature = parser.get<float>("--temperature");
         req.sampling.top_k = parser.get<int>("--top-k");

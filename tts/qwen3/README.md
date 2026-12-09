@@ -37,6 +37,12 @@ cmake --build <build> --config Release --target din_tts_qwen3_cli
 <build/bin>/din_tts_qwen3_cli --text "Hello! This is Qwen 3 text to speech." --speaker ryan --lang-id english --model-dir artifacts/qwen3_tts/0.6b-customvoice-onnx-bf16 --output out.wav
 ```
 
-Accepted `--provider` values are `trt-rtx` (default) and `cpu`. Use `--speaker` (`ryan`, `serena`, `vivian`, `aiden`, `eric`, `dylan`, `uncle_fu`, `ono_anna`, `sohee`), `--lang-id` (`english`, `chinese`, `japanese`, `korean`, `german`, `french`, `russian`, `portuguese`, `spanish`, `italian`, or `auto`), `--seed`, `--temperature`, `--top-k`, `--top-p`, `--repetition-penalty`, and `--non-streaming`.
+Accepted `--provider` values are `trt-rtx` (default) and `cpu`. Use `--speaker` (`ryan`, `serena`, `vivian`, `aiden`, `eric`, `dylan`, `uncle_fu`, `ono_anna`, `sohee`), `--lang-id` (`english`, `chinese`, `japanese`, `korean`, `german`, `french`, `russian`, `portuguese`, `spanish`, `italian`, or `auto`), `--seed`, `--temperature`, `--top-k`, `--top-p`, `--repetition-penalty`, and `--streaming-prompt` (default is non-streaming full-text prefill, matching upstream `generate_custom_voice`).
+
+To evaluate round-trip intelligibility (WER/CER) and pause structure against upstream PyTorch using Whisper:
+
+```bash
+python tts/qwen3/eval/asr_roundtrip.py --modes cpp_nonstream pytorch_nonstream --seeds 42 43
+```
 
 See [EXPERIMENTS.md](EXPERIMENTS.md) for export rationale, TRT-RTX compatibility notes, and benchmark history.
