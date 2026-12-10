@@ -380,22 +380,19 @@ def main():
         default=["cpp_nonstream", "cpp_stream", "pytorch_nonstream", "pytorch_stream"],
         help="Synthesis backends/modes to compare",
     )
+    parser.add_argument("--size", choices=["0.6B", "1.7B"], default="0.6B", help="Default model size for paths")
     parser.add_argument("--asr-model", default="openai/whisper-small", help="Whisper HF ID or local path")
-    parser.add_argument("--tts-model", default="artifacts/qwen3_tts/hf-0.6b-customvoice", help="PyTorch TTS checkpoint")
+    parser.add_argument("--tts-model", help="PyTorch TTS checkpoint (defaults from --size)")
     parser.add_argument(
         "--cpp-cli",
         type=Path,
         default=Path("out/build/windows-x64/bin/Release/din_tts_qwen3_cli.exe"),
     )
-    parser.add_argument(
-        "--onnx-dir",
-        type=Path,
-        default=Path("artifacts/qwen3_tts/0.6b-customvoice-onnx-bf16"),
-    )
+    parser.add_argument("--onnx-dir", type=Path, help="Exported ONNX artifact directory (defaults from --size)")
     parser.add_argument("--provider", choices=["trt-rtx", "cpu"], default="trt-rtx")
     parser.add_argument("--ep-cache", type=Path, default=Path("artifacts/qwen3_tts/cpp_rt_cache"))
     parser.add_argument("--ep-context-dir", type=Path, default=Path("artifacts/qwen3_tts/cpp_ep_context"))
-    parser.add_argument("--out-dir", type=Path, default=Path("artifacts/qwen3_tts/eval"))
+    parser.add_argument("--out-dir", type=Path, help="Output eval directory (defaults from --size)")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43])
     parser.add_argument("--temperature", type=float, default=0.9)
     parser.add_argument("--top-k", type=int, default=50)
@@ -405,8 +402,19 @@ def main():
     parser.add_argument("--max-new-tokens", type=int, default=300)
     parser.add_argument("--prompts-file", type=Path, help="Optional JSON list of {prompt_id,text,speaker,language}")
     parser.add_argument("--transcribe-wavs", type=Path, nargs="+", help="Transcribe existing WAV files and exit")
-    parser.add_argument("--report", type=Path, default=Path("artifacts/qwen3_tts/eval/asr_roundtrip_report.json"))
+    parser.add_argument("--report", type=Path, help="Output JSON report path (defaults under --out-dir)")
     args = parser.parse_args()
+
+    size_tag = args.size.lower()
+    if args.tts_model is None:
+        local_ckpt = Path(f"artifacts/qwen3_tts/hf-{size_tag}-customvoice")
+        args.tts_model = str(local_ckpt) if local_ckpt.is_dir() else f"Qwen/Qwen3-TTS-12Hz-{args.size}-CustomVoice"
+    if args.onnx_dir is None:
+        args.onnx_dir = Path(f"artifacts/qwen3_tts/{size_tag}-customvoice-onnx-bf16")
+    if args.out_dir is None:
+        args.out_dir = Path(f"artifacts/qwen3_tts/eval_{size_tag}")
+    if args.report is None:
+        args.report = args.out_dir / "asr_roundtrip_report.json"
 
     print(f"Loading ASR verifier: {args.asr_model}", flush=True)
     asr = WhisperTranscriber(args.asr_model)

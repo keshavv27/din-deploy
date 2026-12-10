@@ -159,9 +159,9 @@ public:
     }
 };
 
-inline size_t ElementBytes(const Ort::Value& value)
+inline size_t ElementBytes(ONNXTensorElementDataType dtype)
 {
-    return value.GetTensorTypeAndShapeInfo().GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ? 4 : 2;
+    return dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ? 4 : 2;
 }
 
 #ifdef DIN_QWEN3_TTS_CUDA
@@ -176,7 +176,9 @@ inline bool UsesCudaMemory(const OrtRunner& runner)
 
 inline void ZeroTensor(OrtRunner& runner, Ort::Value& value)
 {
-    const auto bytes = value.GetTensorTypeAndShapeInfo().GetElementCount() * ElementBytes(value);
+    const auto info = value.GetTensorTypeAndShapeInfo();
+    const auto dtype = info.GetElementType();
+    const auto bytes = info.GetElementCount() * ElementBytes(dtype);
     if (!runner.HasDeviceIo())
     {
         std::memset(value.GetTensorMutableRawData(), 0, bytes);
@@ -193,11 +195,9 @@ inline void ZeroTensor(OrtRunner& runner, Ort::Value& value)
     }
 #endif
     std::vector<uint8_t> zeros(bytes, 0);
-    const auto info = value.GetTensorTypeAndShapeInfo();
     const auto shape = info.GetShape();
     const auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    auto source =
-        Ort::Value::CreateTensor(memory, zeros.data(), bytes, shape.data(), shape.size(), info.GetElementType());
+    auto source = Ort::Value::CreateTensor(memory, zeros.data(), bytes, shape.data(), shape.size(), dtype);
     Ort::ThrowOnError(runner.env.CopyTensor(source, value, *runner.compute_stream));
     din::common::NotificationPtr done(*runner.compute_stream);
     done.Record();
@@ -375,8 +375,14 @@ struct Qwen3TtsPipeline::Impl
     int vocoder_frames = 300;
     int vocoder_left_context = 25;
 
+    // Model variant metadata.
+    std::string model_type;
+    std::string model_size;
+    bool supports_instruct = false;
+
     // Special token IDs from metadata.json.
     int64_t im_start_id = 0;
+    int64_t im_end_id = 0;
     int64_t tts_pad_id = 0;
     int64_t tts_bos_id = 0;
     int64_t tts_eos_id = 0;
@@ -568,7 +574,14 @@ struct Qwen3TtsPipeline::Impl
         if (vocoder_frames <= 0 || vocoder_left_context < 0 || vocoder_left_context >= vocoder_frames)
             throw std::invalid_argument("Invalid vocoder_chunk_frames / vocoder_left_context");
 
+        model_type = metadata.value("tts_model_type", std::string{"custom_voice"});
+        model_size = metadata.value("tts_model_size", std::string{"0b6"});
+        supports_instruct = metadata.value(
+            "supports_instruct",
+            model_type == "voice_design" || (model_type == "custom_voice" && LowerTrim(model_size) != "0b6"));
+
         im_start_id = st.at("im_start_token_id");
+        im_end_id = st.at("im_end_token_id");
         tts_pad_id = st.at("tts_pad_token_id");
         tts_bos_id = st.at("tts_bos_token_id");
         tts_eos_id = st.at("tts_eos_token_id");
@@ -783,6 +796,29 @@ struct Qwen3TtsPipeline::Impl
                 prefill[base + i] = a[i] + b[i];
         };
 
+        // 0. Optional style instruction prefix (1.7B CustomVoice / VoiceDesign):
+        //    <|im_start|>user\n{instruct}<|im_end|>\n (text track only).
+        if (!req.instruct.empty())
+        {
+            if (!supports_instruct)
+            {
+                throw std::invalid_argument("--instruct is not supported by model '" + model_type + "' (" + model_size +
+                                            "); use a 1.7B CustomVoice or VoiceDesign export");
+            }
+            const auto user_prefix = tokenizer->Encode("user\n", false);
+            const auto ins_tokens = tokenizer->Encode(req.instruct, false);
+            const auto nl_tokens = tokenizer->Encode("\n", false);
+            std::vector<int64_t> instruct_ids;
+            instruct_ids.reserve(2 + user_prefix.size() + ins_tokens.size() + nl_tokens.size());
+            instruct_ids.push_back(im_start_id);
+            instruct_ids.insert(instruct_ids.end(), user_prefix.begin(), user_prefix.end());
+            instruct_ids.insert(instruct_ids.end(), ins_tokens.begin(), ins_tokens.end());
+            instruct_ids.push_back(im_end_id);
+            instruct_ids.insert(instruct_ids.end(), nl_tokens.begin(), nl_tokens.end());
+            const auto instruct_embeds = RunTextEmbed(instruct_ids);
+            prefill.insert(prefill.end(), instruct_embeds.begin(), instruct_embeds.end());
+        }
+
         // 1. Role prefix: <|im_start|>assistant\n (3 tokens)
         prefill.insert(prefill.end(), role_embeds.begin(), role_embeds.end());
 
@@ -993,6 +1029,21 @@ SynthesisResult Qwen3TtsPipeline::SynthesizeToFile(const SynthesisRequest& reque
     auto result = Synthesize(request);
     din::io::SaveAudio(wav_path, result.audio);
     return result;
+}
+
+std::string Qwen3TtsPipeline::ModelType() const
+{
+    return impl_->model_type;
+}
+
+std::string Qwen3TtsPipeline::ModelSize() const
+{
+    return impl_->model_size;
+}
+
+bool Qwen3TtsPipeline::SupportsInstruct() const
+{
+    return impl_->supports_instruct;
 }
 
 std::vector<std::string> Qwen3TtsPipeline::SupportedSpeakers() const

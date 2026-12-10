@@ -519,6 +519,7 @@ class OnnxTtsRunner:
         speaker: str,
         language: str,
         *,
+        instruct: str = "",
         seed: int = 42,
         max_new_tokens: int = 200,
         temperature: float = 0.9,
@@ -526,7 +527,7 @@ class OnnxTtsRunner:
         top_p: float = 1.0,
         repetition_penalty: float = 1.05,
         cp_greedy: bool = False,
-        non_streaming: bool = False,
+        non_streaming: bool = True,
     ) -> tuple[np.ndarray, dict]:
         meta = self.metadata
         tc = meta["talker_config"]
@@ -557,6 +558,17 @@ class OnnxTtsRunner:
         codec_ids = [*codec_prefix, spk_id, tc["codec_pad_id"], tc["codec_bos_id"]]
         codec_embeds = self.run_codec_embed(torch.tensor([codec_ids], dtype=torch.int64))[0]
 
+        instruct_parts = []
+        if instruct:
+            ins_ids = [
+                st["im_start_token_id"],
+                *self.tokenizer.encode("user\n", add_special_tokens=False),
+                *self.tokenizer.encode(instruct, add_special_tokens=False),
+                st["im_end_token_id"],
+                *self.tokenizer.encode("\n", add_special_tokens=False),
+            ]
+            instruct_parts.append(self.run_text_embed(torch.tensor([ins_ids], dtype=torch.int64))[0])
+
         role_ids = [st["im_start_token_id"], *self.tokenizer.encode("assistant\n", add_special_tokens=False)]
         role_embeds = self.run_text_embed(torch.tensor([role_ids], dtype=torch.int64))[0]
 
@@ -572,11 +584,11 @@ class OnnxTtsRunner:
         if non_streaming:
             t_and_eos = torch.cat([text_embeds, tts_eos[None, :]], dim=0) + codec_pad_e[None, :]
             bos_step = (tts_pad + codec_bos_e)[None, :]
-            prefill = torch.cat([role_embeds, prefix_embeds, t_and_eos, bos_step], dim=0)[None, :, :]
+            prefill = torch.cat([*instruct_parts, role_embeds, prefix_embeds, t_and_eos, bos_step], dim=0)[None, :, :]
             trailing = tts_pad[None, :]
         else:
             first_step = (text_embeds[0] + codec_bos_e)[None, :]
-            prefill = torch.cat([role_embeds, prefix_embeds, first_step], dim=0)[None, :, :]
+            prefill = torch.cat([*instruct_parts, role_embeds, prefix_embeds, first_step], dim=0)[None, :, :]
             trailing = torch.cat([text_embeds[1:], tts_eos[None, :]], dim=0) if len(text_embeds) > 1 else tts_eos[None, :]
 
         # Cache codec and code-predictor embedding tables on host (populated from ONNX graphs)
@@ -906,7 +918,8 @@ def validate_parity(runner: OnnxTtsRunner, ckpt_dir: Path, atol: float, vocoder_
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--onnx-dir", type=Path, default=Path("artifacts/qwen3_tts/0.6b-customvoice-onnx-bf16"))
+    parser.add_argument("--size", choices=["0.6B", "1.7B"], default="0.6B", help="Default model size for --onnx-dir")
+    parser.add_argument("--onnx-dir", type=Path, help="Exported ONNX artifact directory")
     parser.add_argument("--model", help="HF model ID or local checkpoint (defaults to export metadata)")
     parser.add_argument("--provider", choices=["cpu", "trt-rtx"], default="trt-rtx")
     parser.add_argument("--vocoder-frames", type=int, default=300)
@@ -925,15 +938,21 @@ def main():
         "--text",
         default="Hello! This is a quick prototype of Qwen 3 text to speech running on ONNX Runtime.",
     )
+    parser.add_argument("--instruct", default="", help="Optional style instruction (1.7B CustomVoice)")
     parser.add_argument("--speaker", default="ryan")
     parser.add_argument("--language", default="english")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cp-greedy", action="store_true")
+    parser.add_argument("--streaming-prompt", action="store_true")
     parser.add_argument("--non-streaming", action="store_true")
     parser.add_argument("--warmup", action="store_true")
-    parser.add_argument("--output-wav", type=Path, default=Path("artifacts/qwen3_tts/out_opset24_bf16.wav"))
+    parser.add_argument("--output-wav", type=Path)
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if args.onnx_dir is None:
+        args.onnx_dir = Path(f"artifacts/qwen3_tts/{args.size.lower()}-customvoice-onnx-bf16")
+    if args.output_wav is None:
+        args.output_wav = Path(f"artifacts/qwen3_tts/out_{args.size.lower()}_opset24_bf16.wav")
 
     payload: dict = {"onnx_dir": str(args.onnx_dir), "provider": args.provider}
     payload["audit"] = audit_graphs(args.onnx_dir)
@@ -985,22 +1004,25 @@ def main():
         payload["parity_passed"] = all(v["passed"] for v in payload["parity"].values())
 
     if args.synthesize:
+        non_streaming = not args.streaming_prompt
         if args.warmup:
             runner.synthesize(
                 args.text,
                 args.speaker,
                 args.language,
+                instruct=args.instruct,
                 seed=args.seed,
                 cp_greedy=args.cp_greedy,
-                non_streaming=args.non_streaming,
+                non_streaming=non_streaming,
             )
         wav, metrics = runner.synthesize(
             args.text,
             args.speaker,
             args.language,
+            instruct=args.instruct,
             seed=args.seed,
             cp_greedy=args.cp_greedy,
-            non_streaming=args.non_streaming,
+            non_streaming=non_streaming,
         )
         args.output_wav.parent.mkdir(parents=True, exist_ok=True)
         sf.write(str(args.output_wav), wav, runner.metadata["sample_rate"])

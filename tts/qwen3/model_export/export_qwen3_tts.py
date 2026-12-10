@@ -29,6 +29,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from common.model_export.kv_cache import FixedKVCache  # noqa: E402
 
 DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"
+VARIANT_SUFFIX = {"custom_voice": "CustomVoice"}
+VARIANT_SLUG = {"custom_voice": "customvoice"}
 GRAPH_NAMES = ("text_embed", "codec_embed", "cp_embed", "talker", "code_predictor", "vocoder")
 FORMAT_VERSION = 1
 
@@ -522,7 +524,19 @@ def resolve_checkpoint(model_id_or_path: str, revision: str | None, download_dir
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", help=f"HF model ID or local checkpoint directory (default: {DEFAULT_MODEL})")
+    parser.add_argument(
+        "--model",
+        "--checkpoint",
+        dest="model",
+        help="HF model ID or local checkpoint directory (overrides --size/--variant)",
+    )
+    parser.add_argument("--size", choices=["0.6B", "1.7B"], help="Model size when using default HF ID (default: 0.6B)")
+    parser.add_argument(
+        "--variant",
+        choices=sorted(VARIANT_SUFFIX),
+        default="custom_voice",
+        help="Model variant when using default HF ID (default: custom_voice)",
+    )
     parser.add_argument("--revision", help="Optional HF revision or commit")
     parser.add_argument("--download-dir", type=Path, help="Local cache directory for HF checkpoint download")
     parser.add_argument("--output", type=Path, help="Output ONNX artifact directory")
@@ -541,13 +555,19 @@ def main():
     args = parser.parse_args()
 
     precision = "bf16" if args.dtype == "original" else args.dtype
-    default_tag = Path(args.model or DEFAULT_MODEL).name.lower().replace("qwen3-tts-12hz-", "")
-    args.output = args.output or Path(f"artifacts/qwen3_tts/{default_tag}-onnx-{precision}")
+    default_size = args.size or "0.6B"
+    default_model = f"Qwen/Qwen3-TTS-12Hz-{default_size}-{VARIANT_SUFFIX[args.variant]}"
+    if args.output is None:
+        if args.model:
+            tag = Path(args.model).name.lower().replace("qwen3-tts-12hz-", "").removeprefix("hf-")
+        else:
+            tag = f"{default_size.lower()}-{VARIANT_SLUG[args.variant]}"
+        args.output = Path(f"artifacts/qwen3_tts/{tag}-onnx-{precision}")
 
     metadata_path = args.output / "metadata.json"
     existing = json.loads(metadata_path.read_text(encoding="utf-8")) if args.only and metadata_path.exists() else {}
     existing_source = existing.get("source", {})
-    args.model = args.model or existing_source.get("model") or DEFAULT_MODEL
+    args.model = args.model or (existing_source.get("model") if args.size is None else None) or default_model
     args.revision = args.revision if args.revision is not None else existing_source.get("revision")
 
     if existing:
@@ -658,6 +678,8 @@ def main():
             "task": "tts",
             "tts_model_type": cfg.tts_model_type,
             "tts_model_size": cfg.tts_model_size,
+            "supports_instruct": cfg.tts_model_type == "voice_design"
+            or (cfg.tts_model_type == "custom_voice" and "0b6" not in str(cfg.tts_model_size).lower()),
             "tokenizer_type": cfg.tokenizer_type,
             "dtype": str(model.dtype).removeprefix("torch."),
             "vocoder_dtype": vocoder_dtype_name,

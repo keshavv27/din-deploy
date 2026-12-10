@@ -271,20 +271,59 @@ Every graph transformation in `tts/qwen3/model_export/export_qwen3_tts.py` is in
 
 ---
 
+## Experiment 7 — `Qwen3-TTS-12Hz-1.7B-CustomVoice` Export, Parity, `--instruct`, and ASR Round-Trip vs. 0.6B
+
+**Date:** 2026-12-10  
+**Checkpoint:** `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` (`tts_model_size="1b7"`, `talker hidden=2048`, `code_predictor hidden=1024`, `small_to_mtp_projection: Linear(2048 -> 1024, bias=True)`, `supports_instruct=true`)  
+**CLI alignment:** Added `--size 0.6B|1.7B` and `--variant custom_voice` to `export_qwen3_tts.py` (mirroring `asr/qwen3/model_export/export_qwen3_asr.py`); the single C++ executable `din_tts_qwen3_cli` auto-detects 0.6B vs. 1.7B and instruction support from `--model-dir/metadata.json` (matching `din_asr_qwen3_cli`, `din_asr_whisper_cli`, `din_sam2_cli`) and adds `--instruct` for style/emotion control.
+
+### Exported Graph Inventory (BF16 Default, Opset 24)
+
+| File | 1.7B BF16 Size | 0.6B BF16 Size | Nodes (1.7B) | `Attention` / `TensorScatter` |
+| --- | ---: | ---: | ---: | ---: |
+| `talker.onnx` | 2,703.3 MB | 849.2 MB | 2,070 | 28 / 56 |
+| `text_embed.onnx` | 609.5 MB | 605.5 MB | 7 | 0 / 0 |
+| `vocoder.onnx` (FP32) | 436.3 MB | 436.3 MB | 794 | 0 / 0 |
+| `code_predictor.onnx` | 214.6 MB | 210.6 MB | 396 | 5 / 10 |
+| `cp_embed.onnx` | 120.0 MB | 60.0 MB | 3 | 0 / 0 |
+| `codec_embed.onnx` | 12.0 MB | 6.0 MB | 1 | 0 / 0 |
+| **Total** | **4,095.7 MB** | **2,167.6 MB** | — | 33 / 66 |
+
+### Numerical Parity (`validate_qwen3_tts.py --size 1.7B --provider trt-rtx`, Strict `ORT_DISABLE_ALL`, CG=1)
+
+* **`parity_passed: true`** across all 6 graphs vs. PyTorch SDPA BF16 / native FP32 vocoder:
+  * `text_embed`: `max_err=0.0078`, `cos=0.999996`; `codec_embed` & `cp_embed`: `max_err=0.0`
+  * `talker_prefill`: `logits max_err=0.250`, `cos=0.999923`, argmax **match**
+  * `code_predictor` (all 15 steps including `small_to_mtp_projection 2048→1024`): `max_err=0.703`, **15/15 argmax match**
+  * `talker_decode`: `logits max_err=0.188`, `cos=0.999961`, argmax **match**
+  * `vocoder_32f`: `max_err=3.0e-6`, `rms=1.0e-6`, `cos=0.999667`
+
+### C++ TRT-RTX Performance & ASR Round-Trip Comparison (`1.7B` vs. `0.6B`, RTX 5090)
+
+| Model (C++ `trt-rtx`, BF16, `non_streaming=true`) | Talker Decode | Code Predictor (15×/f) | Vocoder (300f) | **ms/frame** | **RTF** | **Speed vs RT** | **Mean WER** | **Mean CER** | **Mean Pauses / Max** |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0.6B-CustomVoice` | 1.69 ms/f | 5.36 ms/f | 24.8 ms | **7.32 ms** | 0.0915 | **10.93×** | 12.6% | 4.54% | 1.50 / 238 ms |
+| **`1.7B-CustomVoice`** | **2.92 ms/f** | **5.62 ms/f** | **26.1 ms** | **8.99 ms** | **0.1124** | **8.90×** | **7.7%** | **2.53%** | **1.75 / 418 ms** |
+| `1.7B-CustomVoice` (`--instruct`) | 2.99 ms/f | 5.79 ms/f | 34.6 ms | **9.38 ms** | 0.1173 | **8.53×** | — | — | — |
+
+* **Qualitative / intelligibility leap:** Across all 12 `1.7B` eval clips (`6 prompts × 2 seeds`), **zero words were mispronounced** — even `serena` on `numbers_contractions` rendered `"24 kilohertz with 16 codebooks and 9 preset voices"` cleanly on both seeds (eliminating 0.6B's Mandarin code-switching on `"16"`). Every residual WER count came purely from Whisper formatting `"Qwen 3"` / `"kHz"` / `"code books"`.
+* **Pause & prosody fidelity:** On `pauses_question` (`"Let me pause for a second..."`), 1.7B naturally inserted a ~1 s pause (`1330 ms` / `960 ms`), and hit 4–5 crisp pauses on `pauses_clauses` across both seeds.
+* **Sample outputs ready to review:** `artifacts/qwen3_tts/out_1.7b_cpp_trt_rtx.wav`, `artifacts/qwen3_tts/out_1.7b_instruct_calm.wav`, and `artifacts/qwen3_tts/eval_1.7b/cpp_nonstream/*.wav`.
+
+---
+
 ## Bottlenecks & Action Plan for Production `din-deploy` Integration
 
-Experiment 5 delivers **10.93× real-time (`7.32 ms/frame`, `RTF = 0.0915`)** natively in C++ on RTX 5090 with full upstream sampling (`subtalker_dosample=true`) and zero external plugins. Remaining optimization & feature milestones:
+Experiment 5 & 7 deliver **10.93× real-time (`0.6B`)** and **8.90× real-time (`1.7B`)** natively in C++ on RTX 5090 with full upstream sampling (`subtalker_dosample=true`) and zero external plugins. Remaining milestones:
 
-1. **Optional Code Predictor Further Optimization (`73%` of C++ E2E time):**
-   * `code_predictor` currently does 15 host↔device round-trips per frame (`0.36 ms/step × 15 = 5.36 ms/frame`). Next options to explore:
-     * Keep `cp_embed` lookup inside `code_predictor.onnx` / on-device to cut H2D embedding upload per step.
-     * Note from Exp 6: greedy Code Predictor (`--cp-greedy`) noticeably flattens pauses (`1.50 → 0.75` pauses/clip), so keeping sampled Code Predictor (or on-GPU sampling) is preferable for quality.
+1. **Optional Code Predictor Further Optimization:**
+   * `code_predictor` is ~`62%` of 1.7B E2E time (`5.62 ms/frame` across 15 steps). Keeping `cp_embed` lookup inside `code_predictor.onnx` / on-device can cut H2D upload per step without sacrificing sampled Code Predictor quality.
 2. **Model & Feature Expansion:**
-   * Verify `1.7B-CustomVoice` and `1.7B-VoiceDesign` (`instruct` prompt support) on `export_qwen3_tts.py` + `din_tts_qwen3_cli` (1.7B is also expected to handle tricky acronyms/digits much better than 0.6B).
+   * Add `1.7B-VoiceDesign` (`--variant voice_design`, reuses `--instruct` without preset speaker ID).
    * Add `0.6B/1.7B-Base` voice cloning (`speaker_encoder.onnx` + `speech_encoder.onnx`).
    * Add stateful streaming vocoder export (`4–8` frames) + streaming PCM stdout mode (`--stream`) for low-latency incremental playback.
 3. **Next Verification Steps:**
-   - [x] Build and validate `tts/qwen3/model_export/export_qwen3_tts.py` & `validate_qwen3_tts.py` (opset 24, BF16 + FP32, `TensorScatter`) on `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`.
-   - [x] Add `din::io::SaveAudio` (`common/io/audio.h/.cpp`) and build `tts/qwen3/` C++ runtime + `din_tts_qwen3_cli` + unit tests.
-   - [x] Build and run ASR round-trip intelligibility & pause-structure evaluation (`tts/qwen3/eval/asr_roundtrip.py`, Whisper-small) comparing C++ TRT-RTX vs. official PyTorch.
+   - [x] Build and validate `tts/qwen3/model_export/export_qwen3_tts.py` & `validate_qwen3_tts.py` (opset 24, BF16 + FP32, `TensorScatter`) on `0.6B-CustomVoice` and `1.7B-CustomVoice`.
+   - [x] Add `din::io::SaveAudio` (`common/io/audio.h/.cpp`) and build `tts/qwen3/` C++ runtime + `din_tts_qwen3_cli` + `--instruct` + unit tests.
+   - [x] Build and run ASR round-trip intelligibility & pause-structure evaluation (`tts/qwen3/eval/asr_roundtrip.py`, Whisper-small) comparing 0.6B vs. 1.7B and C++ vs. official PyTorch.
    - [ ] Update top-level `README.md` supported models table once ready to merge.

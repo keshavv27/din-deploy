@@ -40,6 +40,7 @@ struct SamplingConfig
 struct SynthesisRequest
 {
     std::string text;
+    std::string instruct;  // Optional style/emotion instruction (supported by 1.7B CustomVoice / VoiceDesign).
     std::string speaker = "ryan";
     std::string language = "english";
     int max_new_tokens = 2048;       // 12.5 Hz frames (2048 = 163.84 s), clamped by cache_capacity.
@@ -73,6 +74,9 @@ public:
     SynthesisResult Synthesize(const SynthesisRequest& request);
     SynthesisResult SynthesizeToFile(const SynthesisRequest& request, const std::filesystem::path& wav_path);
 
+    [[nodiscard]] std::string ModelType() const;
+    [[nodiscard]] std::string ModelSize() const;
+    [[nodiscard]] bool SupportsInstruct() const;
     [[nodiscard]] std::vector<std::string> SupportedSpeakers() const;
     [[nodiscard]] std::vector<std::string> SupportedLanguages() const;
 

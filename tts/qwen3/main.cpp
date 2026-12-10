@@ -20,6 +20,9 @@ int main(int argc, char** argv)
         parser.add_description("Qwen3-TTS (12Hz CustomVoice) text-to-speech CLI.");
         parser.add_argument("--text").default_value(std::string{}).help("Text to synthesize");
         parser.add_argument("--text-file").default_value(std::string{}).help("UTF-8 text file to synthesize");
+        parser.add_argument("--instruct")
+            .default_value(std::string{})
+            .help("Optional natural-language style/emotion instruction (1.7B CustomVoice)");
         parser.add_argument("--speaker").default_value(req.speaker).help("Preset CustomVoice speaker name");
         parser.add_argument("--lang-id")
             .default_value(req.language)
@@ -76,6 +79,7 @@ int main(int argc, char** argv)
         config.vocoder_left_context = parser.get<int>("--vocoder-left-context");
         config.enable_cuda_graph = !parser.get<bool>("--no-cuda-graph");
 
+        req.instruct = parser.get<std::string>("--instruct");
         req.speaker = parser.get<std::string>("--speaker");
         req.language = parser.get<std::string>("--lang-id");
         req.max_new_tokens = parser.get<int>("--max-new-tokens");
@@ -120,8 +124,11 @@ int main(int argc, char** argv)
                                         : 0.0f;
         nlohmann::json output{
             {"output", output_path},
+            {"model_type", pipeline.ModelType()},
+            {"model_size", pipeline.ModelSize()},
             {"speaker", req.speaker},
             {"language", req.language},
+            {"instruct", req.instruct},
             {"sample_rate", result.audio.sample_rate},
             {"samples", result.audio.samples.size()},
             {"prefill_tokens", result.prefill_tokens},
