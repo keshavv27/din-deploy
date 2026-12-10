@@ -49,6 +49,7 @@ For components supplied through an SDK or binary package, the corresponding vend
 - `accelerate`: Apache-2.0
 - `datasets`: Apache-2.0
 - `diffusers`: Apache-2.0
+- `einops`: MIT
 - `huggingface_hub`: Apache-2.0
 - `jiwer`: Apache-2.0
 - `librosa>=0.10.2`: ISC
@@ -64,6 +65,7 @@ For components supplied through an SDK or binary package, the corresponding vend
 - `onnxscript`: MIT
 - `pillow`: [HPND / Pillow license](https://github.com/python-pillow/Pillow/blob/main/LICENSE)
 - `pytest`: MIT
+- `qwen-tts`: Apache-2.0: <https://github.com/QwenLM/Qwen3-TTS/blob/main/LICENSE>
 - `PyYAML`: MIT
 - `ruff`: MIT
 - `safetensors`: Apache-2.0
@@ -102,6 +104,8 @@ For components supplied through an SDK or binary package, the corresponding vend
 - `Qwen/Qwen3-ASR-0.6B-hf`: Apache-2.0
 - `Qwen/Qwen3-ASR-1.7B-hf`: Apache-2.0
 - `Qwen/Qwen3-ForcedAligner-0.6B-hf`: Apache-2.0
+- `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`: Apache-2.0
+- `Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`: Apache-2.0
 
 ## PCRE2 notice
 

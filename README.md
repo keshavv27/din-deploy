@@ -22,6 +22,12 @@ DIN Deploy is a collection of practical samples for exporting and running local 
 | Qwen3 ASR | `Qwen/Qwen3-ASR-0.6B-hf`<br>`Qwen/Qwen3-ASR-1.7B-hf` | [Qwen3](asr/qwen3/README.md) |
 | Qwen3 Forced Aligner | `Qwen/Qwen3-ForcedAligner-0.6B-hf` | [Qwen3](asr/qwen3/README.md) |
 
+### Speech synthesis
+
+| Model | Hugging Face ID | Docs |
+| --- | --- | --- |
+| Qwen3 TTS | `Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice`<br>`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice` | [Qwen3 TTS](tts/qwen3/README.md) |
+
 ### Computer Vision
 
 | Model     | Hugging Face ID                                                                                                                         | Docs                          |
@@ -93,6 +99,7 @@ Build one sample rather than the whole project by naming its target:
 cmake --build out/build/<preset> --config Release --target din_asr_nemotron_cli
 cmake --build out/build/<preset> --config Release --target din_asr_parakeet_tdt_cli
 cmake --build out/build/<preset> --config Release --target din_asr_whisper_cli
+cmake --build out/build/<preset> --config Release --target din_tts_qwen3_cli
 cmake --build out/build/<preset> --config Release --target din_flux2_cli
 ```
 

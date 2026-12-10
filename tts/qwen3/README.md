@@ -46,5 +46,3 @@ To evaluate round-trip intelligibility (WER/CER) and pause structure against ups
 ```bash
 python tts/qwen3/eval/asr_roundtrip.py --size 1.7B --modes cpp_nonstream pytorch_nonstream --seeds 42 43
 ```
-
-See [EXPERIMENTS.md](EXPERIMENTS.md) for export rationale, TRT-RTX compatibility notes, and benchmark history.

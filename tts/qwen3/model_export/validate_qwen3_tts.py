@@ -936,7 +936,7 @@ def main():
     parser.add_argument("--synthesize", action="store_true", help="Run E2E synthesis benchmark and write WAV")
     parser.add_argument(
         "--text",
-        default="Hello! This is a quick prototype of Qwen 3 text to speech running on ONNX Runtime.",
+        default="Hello! This is Qwen 3 text to speech running on ONNX Runtime.",
     )
     parser.add_argument("--instruct", default="", help="Optional style instruction (1.7B CustomVoice)")
     parser.add_argument("--speaker", default="ryan")
